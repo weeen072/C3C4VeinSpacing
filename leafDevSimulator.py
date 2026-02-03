@@ -1,342 +1,659 @@
-import copy
-import matplotlib.pylab as plt
+#!/usr/bin/env python3
+"""
+Leaf development simulator (SHR/SCR/SC/Auxin/SG):
+
+Usage examples:
+  python leafDevSimulator.py 1 1 1 1 1 --record_step 100000 --end_time 800000
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from typing import List, Dict, Any
+import csv
 import numpy as np
-import sys
 
-end_time = 1000000
-EPSILON = 0.000001 # numeric small number
-N_sigma = 0.05  # stochastic noise
-np.random.seed(1)
 
-#synthesis and degradation
-deg_coef = 20
-C3_SHR_coef = float(sys.argv[1])
-C3_SCR_coef = float(sys.argv[2])
-C3_auxin_coef = float(sys.argv[3])
+# -----------------------------
+# Utilities
+# -----------------------------
 
-#SHR
-k_deg_S = deg_coef*2e-06
-vm_syn_S_V = C3_SHR_coef*5*1e-3
-vm_syn_S_M = C3_SHR_coef*10*1e-5
-cond_S = 0.5*1e-4
-#SCR
-k_deg_C = deg_coef*2e-06
-vm_syn_C_V = C3_SCR_coef*2*1e-3
-vm_syn_C_M = C3_SCR_coef*5*1e-3
-c0_C_SC = 0.0
-c1_C_SC = -0.2
-c2_C_SC = 2
-cond_C = 0
-#SHR-SCR
-k_deg_SC = deg_coef*2e-06
-km_SC_S = 40
-km_SC_C = 40
-vm_syn_SC_V = 5*1e-3
-vm_syn_SC_M = 5*1e-3
-cond_SC = 0
-#Auxin
-k_deg_auxin = 0.1*deg_coef*2e-06
-vm_syn_auxin_V = 0
-vm_syn_auxin_M = C3_auxin_coef*1e-3
-b0_auxin_SC = 0.25
-b1_auxin_SC = 0.2
-b2_auxin_SC = -1
-cond_auxin = 0.2*1e-4
-#SG (substrate for growth)
-cond_SG = 0.2*1e-4
+EPSILON = 1e-6
 
-#cell growth
-cell_Vol = 1 # leaf M cell volume
-cell_Vol_upper = 2  # critical volume for cell division
-vm_Vol_growth = 5*8e-6  # volume growth coef./second
-km_growth_SG = 20
-SG2growth_coef = 10 # cell growth cost
-SG2maintain_coef = 100*1e-6 # cell maintenance cost
-#SC --> growth
-a0_growth_SC = 0
-a1_growth_SC = -0.1
-a2_growth_SC = 2
-#Auxin --| growth
-d0_growth_auxin = 0.25
-d1_growth_auxin = 0.2
-d2_growth_auxin = -1
 
-#vein formation
-auxin_upper = 30
+def clipped_noise(rng: np.random.Generator, sigma: float) -> float:
+    """Multiplicative noise clipped to [-0.9, 0.9] then shifted by 1."""
+    return 1.0 + float(np.clip(rng.normal(scale=sigma), -0.9, 0.9))
 
-#### initial concentrations.
-c_S_V = 0
-c_C_V = 0
-c_SC_V = 0
-c_auxin_V = 0
-c_SG_V = 50
 
-c_S_M = 0
-c_C_M = 0
-c_SC_M = 0
-c_auxin_M = 0
-c_SG_M = 20
+def sigmoid(a1: float, x: float, a2: float) -> float:
+    """1 / (1 + exp(a1*x + a2))"""
+    return 1.0 / (1.0 + np.exp(a1 * x + a2))
 
-cell_list = []
-#### composition of elements
-# name
-# volume
-# conc: SHR, SCR, S-C, auxin, SG
-# vmax_and_cond: vm_S, vm_C, vm_SC, vm_auxin, vm_growth, cond_coef (for S, C, SC, auxin, SG)
-rd1 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd2 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd3 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd4 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd5 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd6 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-cell_list.append(['V', 1, [c_S_V,c_C_V,c_SC_V,c_auxin_V,c_SG_V], [vm_syn_S_V*rd1, vm_syn_C_V*rd2, vm_syn_SC_V*rd3, vm_syn_auxin_V*rd4, vm_Vol_growth*rd5, 1*rd6]])  # left Vein
-rd1 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd2 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd3 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd4 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd5 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd6 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-cell_list.append(['M', 1, [c_S_M,c_C_M,c_SC_M,c_auxin_M,c_SG_M], [vm_syn_S_M*rd1, vm_syn_C_M*rd2, vm_syn_SC_M*rd3, vm_syn_auxin_M*rd4, vm_Vol_growth*rd5, 1*rd6]])  # M1
-rd1 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd2 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd3 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd4 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd5 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd6 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-cell_list.append(['M', 1, [c_S_M,c_C_M,c_SC_M,c_auxin_M,c_SG_M], [vm_syn_S_M*rd1, vm_syn_C_M*rd2, vm_syn_SC_M*rd3, vm_syn_auxin_M*rd4, vm_Vol_growth*rd5, 1*rd6]])  # M2
-rd1 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd2 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd3 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd4 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd5 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd6 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-cell_list.append(['M', 1, [c_S_M,c_C_M,c_SC_M,c_auxin_M,c_SG_M], [vm_syn_S_M*rd1, vm_syn_C_M*rd2, vm_syn_SC_M*rd3, vm_syn_auxin_M*rd4, vm_Vol_growth*rd5, 1*rd6]])  # M3
-rd1 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd2 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd3 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd4 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd5 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd6 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-cell_list.append(['M', 1, [c_S_M,c_C_M,c_SC_M,c_auxin_M,c_SG_M], [vm_syn_S_M*rd1, vm_syn_C_M*rd2, vm_syn_SC_M*rd3, vm_syn_auxin_M*rd4, vm_Vol_growth*rd5, 1*rd6]])  # M4
-rd1 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd2 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd3 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd4 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd5 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd6 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-cell_list.append(['M', 1, [c_S_M,c_C_M,c_SC_M,c_auxin_M,c_SG_M], [vm_syn_S_M*rd1, vm_syn_C_M*rd2, vm_syn_SC_M*rd3, vm_syn_auxin_M*rd4, vm_Vol_growth*rd5, 1*rd6]])  # M5
-rd1 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd2 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd3 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd4 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd5 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-rd6 = (1+min(0.9,max(-0.9,np.random.normal(scale=N_sigma))))
-cell_list.append(['V', 1, [c_S_V,c_C_V,c_SC_V,c_auxin_V,c_SG_V], [vm_syn_S_V*rd1, vm_syn_C_V*rd2, vm_syn_SC_V*rd3, vm_syn_auxin_V*rd4, vm_Vol_growth*rd5, 1*rd6]])  # right Vein
 
-# record conc change with time for plot
-conc_S_time = []
-conc_C_time = []
-conc_SC_time = []
-conc_auxin_time = []
-conc_SG_time = []
-record_step = 1000
+def mcl_list_from_identities(cell_types: List[str]) -> List[int]:
+    """
+    Compute mesophyll cell layers (MCL) between veins.
+    """
+    s = "".join(cell_types)
+    parts = s.split("V")[1:-1]  # ignore leftmost/rightmost boundaries
+    return [len(p) for p in parts]
 
-real_simulation = 1
+def fmt_list(values: List[float], ndigits: int = 1) -> str:
+    """Format list of floats as comma-separated string with fixed decimals."""
+    fmt = f"{{:.{ndigits}f}}"
+    return ",".join(fmt.format(float(v)) for v in values)
 
-# simulation
-for t_i in range(end_time):
-    cellNUM = len(cell_list)
-    cell_list_new = [cell_list[0] for _ in range(cellNUM*2)]
-    pos_i = 0
-    for c_i in range(cellNUM):
-        new_vein = 0
-        cn_temp = cell_list[c_i][0]
-        cell_Vol_temp = cell_list[c_i][1]
-        c_SHR_temp, c_SCR_temp, c_SC_temp, c_auxin_temp, c_SG_temp = cell_list[c_i][2]
-        vm_S_temp, vm_C_temp, vm_SC_temp, vm_auxin_temp, vm_growth_temp, cond_coef_temp = cell_list[c_i][3]
-        cond_S_temp, cond_C_temp, cond_SC_temp, cond_auxin_temp, cond_SG_temp = cond_coef_temp*np.array([cond_S, cond_C, cond_SC, cond_auxin, cond_SG])
+# -----------------------------
+# Model container
+# -----------------------------
 
-        c_i_left = c_i - 1
-        c_SHR_left, c_SCR_left, c_SC_left, c_auxin_left, c_SG_left = cell_list[c_i_left][2]
-        vm_S_left, vm_C_left, vm_SC_left, vm_auxin_left, vm_growth_left, cond_coef_left = cell_list[c_i_left][3]
-        cond_S_left, cond_C_left, cond_SC_left, cond_auxin_left, cond_SG_left = cond_coef_left*np.array([cond_S, cond_C, cond_SC, cond_auxin, cond_SG])
-        cond_S_left = min(cond_S_left,cond_S_temp)
-        cond_C_left = min(cond_C_left, cond_C_temp)
-        cond_SC_left = min(cond_SC_left, cond_SC_temp)
-        cond_auxin_left = min(cond_auxin_left, cond_auxin_temp)
-        cond_SG_left = min(cond_SG_left, cond_SG_temp)
+@dataclass
+class Params:
+    # runtime
+    end_time: int = 1_000_000
+    record_step: int = 100000
+    seed: int = 1
+    noise_sigma: float = 0.05
 
-        c_i_right = c_i + 1
-        if c_i_right == cellNUM:
-            c_i_right = 0
-        c_SHR_right, c_SCR_right, c_SC_right, c_auxin_right, c_SG_right = cell_list[c_i_right][2]
-        vm_S_right, vm_C_right, vm_SC_right, vm_auxin_right, vm_growth_right, cond_coef_right = cell_list[c_i_right][3]
-        cond_S_right, cond_C_right, cond_SC_right, cond_auxin_right, cond_SG_right = cond_coef_right*np.array([cond_S, cond_C, cond_SC, cond_auxin, cond_SG])
-        cond_S_right = min(cond_S_right,cond_S_temp)
-        cond_C_right = min(cond_C_right, cond_C_temp)
-        cond_SC_right = min(cond_SC_right, cond_SC_temp)
-        cond_auxin_right = min(cond_auxin_right, cond_auxin_temp)
-        cond_SG_right = min(cond_SG_right, cond_SG_temp)
+    # Input multipliers
+    SHR_coef: float = 1.0
+    SCR_coef: float = 1.0
+    auxin_coef: float = 1.0
+    cond_S_coef: float = 1.0
+    km_SC_C_coef: float = 1.0
 
-        v_SHR_deg = c_SHR_temp*cell_Vol_temp*k_deg_S
-        v_SHR_left_in = (c_SHR_left - c_SHR_temp)*cond_S_left
-        v_SHR_right_in = (c_SHR_right - c_SHR_temp)*cond_S_right
-        if (c_SHR_temp < EPSILON) or (c_SCR_temp < EPSILON):
-            v_SC_syn = 0
-        else:
-            v_SC_syn = vm_SC_temp * 1/(1+km_SC_S/c_SHR_temp+km_SC_C/c_SCR_temp)
-        c_SHR_temp = c_SHR_temp + (vm_S_temp - v_SHR_deg + v_SHR_left_in + v_SHR_right_in - v_SC_syn)/cell_Vol_temp
+    # Domain expansion (35S)
+    SHR_35S: int = 0  # 1: ectopic expression; 0: restricted
 
-        v_SCR_syn = vm_C_temp*(c0_C_SC+1/(1+np.exp(c1_C_SC*c_SC_temp+c2_C_SC)))
-        v_SCR_deg = c_SCR_temp * cell_Vol_temp * k_deg_C
-        v_SCR_left_in = (c_SCR_left - c_SCR_temp) * cond_C_left
-        v_SCR_right_in = (c_SCR_right - c_SCR_temp) * cond_C_right
-        c_SCR_temp = c_SCR_temp + (v_SCR_syn - v_SCR_deg + v_SCR_left_in + v_SCR_right_in - v_SC_syn)/cell_Vol_temp
+    # Nutrient->vein threshold coupling
+    auxin_upper0: float = 30.0
+    alpha: float = -0.5
+    SG_ref: float = 50.0
 
-        v_SC_deg = c_SC_temp * cell_Vol_temp * k_deg_SC
-        v_SC_left_in = (c_SC_left - c_SC_temp) * cond_SC_left
-        v_SC_right_in = (c_SC_right - c_SC_temp) * cond_SC_right
-        c_SC_temp = c_SC_temp + (v_SC_syn - v_SC_deg + v_SC_left_in + v_SC_right_in)/cell_Vol_temp
+    # initial tissue architecture
+    initial_m_cells_between_veins: int = 5
 
-        if cn_temp != 'V':
-            v_auxin_syn = vm_auxin_temp * (b0_auxin_SC + 1 / (1 + np.exp(b1_auxin_SC * c_SC_temp + b2_auxin_SC)))
-            v_auxin_deg = c_auxin_temp * cell_Vol_temp * k_deg_auxin
-            v_auxin_left_in = (c_auxin_left - c_auxin_temp) * cond_auxin_left
-            v_auxin_right_in = (c_auxin_right - c_auxin_temp) * cond_auxin_right
-            c_auxin_temp = c_auxin_temp + (v_auxin_syn - v_auxin_deg + v_auxin_left_in + v_auxin_right_in)/cell_Vol_temp
-            if real_simulation:
-                if c_auxin_temp > auxin_upper:
-                    cn_temp = 'V'
-                    new_vein = 1
+
+@dataclass
+class CellState:
+    """
+    Per-cell state, stored as plain python primitives for speed.
+    """
+    cell_type: str  # 'V' or 'M'
+    vol: float
+    # concentrations: SHR, SCR, SC, auxin, SG
+    shr: float
+    scr: float
+    sc: float
+    aux: float
+    sg: float
+    # per-cell v_max/noise: vm_S, vm_C, vm_SC, vm_aux, vm_growth, cond_coef
+    vm_S: float
+    vm_C: float
+    vm_SC: float
+    vm_aux: float
+    vm_growth: float
+    cond_coef: float
+
+
+# -----------------------------
+# Model initialization
+# -----------------------------
+
+def build_default_rates(p: Params) -> Dict[str, Any]:
+    """Compute all scalar parameters that do not vary per cell."""
+    # Degradation
+    k_deg_S = 4e-5
+    k_deg_C = 4e-5
+    k_deg_SC = 4e-5
+    k_deg_aux = 4e-6
+
+    # SHR synthesis & diffusion
+    vm_syn_S_V = p.SHR_coef * 2e-2
+    if p.SHR_35S < 0.5:
+        vm_syn_S_M = p.SHR_coef * 4e-4
+    else:
+        vm_syn_S_M = vm_syn_S_V
+
+    cond_S = p.cond_S_coef * 5e-5
+
+    # SCR synthesis (sigmoid feedback from SC)
+    vm_syn_C_V = p.SCR_coef * 8e-3
+    vm_syn_C_M = p.SCR_coef * 2e-2
+    c0_C_SC = 0.0
+    c1_C_SC = -0.2
+    c2_C_SC = 2.0
+    cond_C = 0.0
+
+    # SHR-SCR complex formation
+    km_SC_S = 40.0
+    km_SC_C = p.km_SC_C_coef * 40.0
+    vm_syn_SC_V = 5e-3
+    vm_syn_SC_M = 5e-3
+    cond_SC = 0.0
+
+    # Auxin synthesis & diffusion (sigmoid regulation by SC)
+    vm_syn_aux_V = 0.0
+    vm_syn_aux_M = p.auxin_coef * 5.5e-4
+    b0_aux_SC = 0.25 # 0.25
+    b1_aux_SC = 0.2 # 0.2
+    b2_aux_SC = -1.0
+    b3_aux_SC = -12.0
+    cond_aux = 2e-5
+
+    # SG diffusion
+    cond_SG =2e-5
+
+    # Growth
+    km_growth_SG = 20.0
+    SG2growth_coef = 1
+    SG2maintain_coef = 1e-5
+
+    # SC -> growth
+    a0_g_SC = 0.0
+    a1_g_SC = -0.1
+    a2_g_SC = 2.0
+
+    # Auxin --| growth (your corrected version)
+    d0_g_aux = 0.25
+    d1_g_aux = 0.2
+    d2_g_aux = -1
+
+    # volume growth coef
+    vm_Vol_growth = 4e-5
+
+    return {
+        "k_deg_S": k_deg_S,
+        "k_deg_C": k_deg_C,
+        "k_deg_SC": k_deg_SC,
+        "k_deg_aux": k_deg_aux,
+
+        "vm_syn_S_V": vm_syn_S_V,
+        "vm_syn_S_M": vm_syn_S_M,
+        "cond_S": cond_S,
+
+        "vm_syn_C_V": vm_syn_C_V,
+        "vm_syn_C_M": vm_syn_C_M,
+        "c0_C_SC": c0_C_SC,
+        "c1_C_SC": c1_C_SC,
+        "c2_C_SC": c2_C_SC,
+        "cond_C": cond_C,
+
+        "km_SC_S": km_SC_S,
+        "km_SC_C": km_SC_C,
+        "vm_syn_SC_V": vm_syn_SC_V,
+        "vm_syn_SC_M": vm_syn_SC_M,
+        "cond_SC": cond_SC,
+
+        "vm_syn_aux_V": vm_syn_aux_V,
+        "vm_syn_aux_M": vm_syn_aux_M,
+        "b0_aux_SC": b0_aux_SC,
+        "b1_aux_SC": b1_aux_SC,
+        "b2_aux_SC": b2_aux_SC,
+        "b3_aux_SC": b3_aux_SC,
+        "cond_aux": cond_aux,
+
+        "cond_SG": cond_SG,
+
+        "km_growth_SG": km_growth_SG,
+        "SG2growth_coef": SG2growth_coef,
+        "SG2maintain_coef": SG2maintain_coef,
+
+        "a0_g_SC": a0_g_SC,
+        "a1_g_SC": a1_g_SC,
+        "a2_g_SC": a2_g_SC,
+
+        "d0_g_aux": d0_g_aux,
+        "d1_g_aux": d1_g_aux,
+        "d2_g_aux": d2_g_aux,
+
+        "vm_Vol_growth": vm_Vol_growth,
+    }
+
+
+def init_cells(p: Params, rates: Dict[str, Any]) -> List[CellState]:
+    """Initialize tissue as V + M... + V with noise per-cell."""
+    rng = np.random.default_rng(p.seed)
+
+    # initial concentrations
+    c_S_V, c_C_V, c_SC_V, c_aux_V, c_SG_V = 0.0, 0.0, 0.0, 0.0, p.SG_ref
+    c_S_M, c_C_M, c_SC_M, c_aux_M, c_SG_M = 0.0, 0.0, 0.0, 0.0, 20.0
+
+    def noisy_vm(vm: float) -> float:
+        return vm * clipped_noise(rng, p.noise_sigma)
+
+    def noisy_condcoef() -> float:
+        return 1.0 * clipped_noise(rng, p.noise_sigma)
+
+    def noisy_growth(vm: float) -> float:
+        return vm * clipped_noise(rng, p.noise_sigma)
+
+    cells: List[CellState] = []
+
+    # Left vein
+    cells.append(CellState(
+        cell_type="V",
+        vol=1.0,
+        shr=c_S_V, scr=c_C_V, sc=c_SC_V, aux=c_aux_V, sg=c_SG_V,
+        vm_S=noisy_vm(rates["vm_syn_S_V"]),
+        vm_C=noisy_vm(rates["vm_syn_C_V"]),
+        vm_SC=noisy_vm(rates["vm_syn_SC_V"]),
+        vm_aux=noisy_vm(rates["vm_syn_aux_V"]),
+        vm_growth=noisy_growth(rates["vm_Vol_growth"]),
+        cond_coef=noisy_condcoef(),
+    ))
+
+    # Mesophyll cells between veins
+    for _ in range(p.initial_m_cells_between_veins):
+        cells.append(CellState(
+            cell_type="M",
+            vol=1.0,
+            shr=c_S_M, scr=c_C_M, sc=c_SC_M, aux=c_aux_M, sg=c_SG_M,
+            vm_S=noisy_vm(rates["vm_syn_S_M"]),
+            vm_C=noisy_vm(rates["vm_syn_C_M"]),
+            vm_SC=noisy_vm(rates["vm_syn_SC_M"]),
+            vm_aux=noisy_vm(rates["vm_syn_aux_M"]),
+            vm_growth=noisy_growth(rates["vm_Vol_growth"]),
+            cond_coef=noisy_condcoef(),
+        ))
+
+    # Right vein
+    cells.append(CellState(
+        cell_type="V",
+        vol=1.0,
+        shr=c_S_V, scr=c_C_V, sc=c_SC_V, aux=c_aux_V, sg=c_SG_V,
+        vm_S=noisy_vm(rates["vm_syn_S_V"]),
+        vm_C=noisy_vm(rates["vm_syn_C_V"]),
+        vm_SC=noisy_vm(rates["vm_syn_SC_V"]),
+        vm_aux=noisy_vm(rates["vm_syn_aux_V"]),
+        vm_growth=noisy_growth(rates["vm_Vol_growth"]),
+        cond_coef=noisy_condcoef(),
+    ))
+
+    return cells
+
+
+# -----------------------------
+# Recording
+# -----------------------------
+
+def snapshot_row(t: int, cells: List[CellState]) -> Dict[str, str]:
+    cell_types = [c.cell_type for c in cells]
+    mcl = mcl_list_from_identities(cell_types)
+
+    row = {
+        "t": str(int(t)),
+        "cell_types": ",".join(cell_types),
+        "MCL": ",".join(str(x) for x in mcl),
+        "shr": fmt_list([c.shr for c in cells], 1),
+        "scr": fmt_list([c.scr for c in cells], 1),
+        "sc": fmt_list([c.sc for c in cells], 1),
+        "aux": fmt_list([c.aux for c in cells], 1),
+        "sg": fmt_list([c.sg for c in cells], 1),
+    }
+    return row
+
+# -----------------------------
+# Simulation
+# -----------------------------
+
+def simulate(p: Params, out_csv: str) -> None:
+    """
+    Run simulation.
+    """
+    rates = build_default_rates(p)
+    cells = init_cells(p, rates)
+    rng = np.random.default_rng(p.seed)
+
+    # Precompute constants for speed
+    k_deg_S = rates["k_deg_S"]
+    k_deg_C = rates["k_deg_C"]
+    k_deg_SC = rates["k_deg_SC"]
+    k_deg_aux = rates["k_deg_aux"]
+
+    km_SC_S = rates["km_SC_S"]
+    km_SC_C = rates["km_SC_C"]
+
+    cond_S0 = rates["cond_S"]
+    cond_C0 = rates["cond_C"]
+    cond_SC0 = rates["cond_SC"]
+    cond_aux0 = rates["cond_aux"]
+    cond_SG0 = rates["cond_SG"]
+
+    km_growth_SG = rates["km_growth_SG"]
+    SG2growth_coef = rates["SG2growth_coef"]
+    SG2maintain_coef = rates["SG2maintain_coef"]
+
+    c0_C_SC = rates["c0_C_SC"]
+    c1_C_SC = rates["c1_C_SC"]
+    c2_C_SC = rates["c2_C_SC"]
+
+    b0_aux_SC = rates["b0_aux_SC"]
+    b1_aux_SC = rates["b1_aux_SC"]
+    b2_aux_SC = rates["b2_aux_SC"]
+    b3_aux_SC = rates["b3_aux_SC"]
+
+    a0_g_SC = rates["a0_g_SC"]
+    a1_g_SC = rates["a1_g_SC"]
+    a2_g_SC = rates["a2_g_SC"]
+
+    d0_g_aux = rates["d0_g_aux"]
+    d1_g_aux = rates["d1_g_aux"]
+    d2_g_aux = rates["d2_g_aux"]
+
+    fieldnames = ["t", "cell_types", "MCL", "shr", "scr", "sc", "aux", "sg"]
+
+    with open(out_csv, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+
+        # Record initial state at t=0
+        writer.writerow(snapshot_row(0, cells))
+        # main loop
+        for t in range(1, p.end_time + 1):
+            n = len(cells)
+            new_cells: List[CellState] = []
+
+            # Track old veins (at the start of this time step) and candidate new veins
+            old_is_vein = [c.cell_type == "V" for c in cells]  # anchors intervals for suppression rules
+            cand_newV: List[bool] = []  # aligned to new_cells indices
+
+            for i in range(n):
+                c = cells[i]
+                left = cells[i - 1]
+                right = cells[0] if (i + 1 == n) else cells[i + 1]
+
+                # Effective conductances
+                cond_coef = c.cond_coef
+                cond_S = min(cond_coef * cond_S0, left.cond_coef * cond_S0)
+                cond_C = min(cond_coef * cond_C0, left.cond_coef * cond_C0)
+                cond_SC = min(cond_coef * cond_SC0, left.cond_coef * cond_SC0)
+                cond_aux = min(cond_coef * cond_aux0, left.cond_coef * cond_aux0)
+                cond_SG = min(cond_coef * cond_SG0, left.cond_coef * cond_SG0)
+
+                cond_S_r = min(cond_coef * cond_S0, right.cond_coef * cond_S0)
+                cond_C_r = min(cond_coef * cond_C0, right.cond_coef * cond_C0)
+                cond_SC_r = min(cond_coef * cond_SC0, right.cond_coef * cond_SC0)
+                cond_aux_r = min(cond_coef * cond_aux0, right.cond_coef * cond_aux0)
+                cond_SG_r = min(cond_coef * cond_SG0, right.cond_coef * cond_SG0)
+
+                cell_type = c.cell_type
+                vol = c.vol
+
+                shr = c.shr
+                scr = c.scr
+                sc = c.sc
+                aux = c.aux
+                sg = c.sg
+
+                # --- SHR dynamics ---
+                v_SHR_deg = shr * vol * k_deg_S
+                v_SHR_in_l = (left.shr - shr) * cond_S
+                v_SHR_in_r = (right.shr - shr) * cond_S_r
+
+                if (shr < EPSILON) or (scr < EPSILON):
+                    v_SC_syn = 0.0
                 else:
-                    v_growth = c_SG_temp / (km_growth_SG + c_SG_temp) * (a0_growth_SC + 1 / (1 + np.exp(a1_growth_SC * c_SC_temp + a2_growth_SC))) * (d0_growth_auxin + 1 / (1 + np.exp(d1_growth_auxin * c_SC_temp + d2_growth_auxin))) * vm_growth_temp * cell_Vol_temp
-                    v_use = v_growth
-                    v_SG_left_in = (c_SG_left - c_SG_temp) * cond_SG_left
-                    v_SG_right_in = (c_SG_right - c_SG_temp) * cond_SG_right
-                    c_SG_temp = c_SG_temp + ( - v_use + v_SG_left_in + v_SG_right_in)/cell_Vol_temp
-                    # conc. will decrease with enlarged cell volume
-                    cell_Vol_temp = cell_Vol_temp + v_growth
-                    dilute_coef= cell_Vol_temp/(cell_Vol_temp+v_growth)
-                    c_SHR_temp, c_SCR_temp, c_SC_temp, c_auxin_temp, c_SG_temp = dilute_coef*np.array([c_SHR_temp, c_SCR_temp, c_SC_temp, c_auxin_temp, c_SG_temp])
-            else:
-                v_growth = c_SG_temp / (km_growth_SG + c_SG_temp) * (a0_growth_SC + 1 / (1 + np.exp(a1_growth_SC * c_SC_temp + a2_growth_SC))) * (d0_growth_auxin + 1 / (1 + np.exp(d1_growth_auxin * c_SC_temp + d2_growth_auxin))) * vm_growth_temp * cell_Vol_temp
-                v_use = SG2growth_coef*v_growth + SG2maintain_coef*cell_Vol_temp
-                v_SG_left_in = (c_SG_left - c_SG_temp) * cond_SG_left
-                v_SG_right_in = (c_SG_right - c_SG_temp) * cond_SG_right
-                c_SG_temp = max(0, c_SG_temp + (- v_use + v_SG_left_in + v_SG_right_in) / cell_Vol_temp)
-        if real_simulation:
-            if (cn_temp != 'V'):
-                if cell_Vol_temp >= 2: # new Ms formation
-                    cell_Vol_temp = cell_Vol_temp/2
-                    rd1 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd2 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd3 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd4 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd5 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd6 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
+                    v_SC_syn = c.vm_SC / (1.0 + km_SC_S / shr + km_SC_C / scr)
 
-                    cell_list_new[pos_i] = [cn_temp, cell_Vol_temp,[c_SHR_temp, c_SCR_temp, c_SC_temp, c_auxin_temp, c_SG_temp], cell_list[c_i][3]]
-                    cell_list_new[pos_i][3]=[vm_syn_S_M * rd1, vm_syn_C_M * rd2, vm_syn_SC_M * rd3, vm_syn_auxin_M * rd4, vm_Vol_growth * rd5, 1 * rd6]
-                    rd1 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd2 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd3 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd4 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd5 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    rd6 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                    cell_list_new[pos_i+1] = [cn_temp, cell_Vol_temp,[c_SHR_temp, c_SCR_temp, c_SC_temp, c_auxin_temp, c_SG_temp], cell_list[c_i][3]]
-                    cell_list_new[pos_i+1][3] = [vm_syn_S_M * rd1, vm_syn_C_M * rd2, vm_syn_SC_M * rd3, vm_syn_auxin_M * rd4,vm_Vol_growth * rd5, 1 * rd6]
-                    pos_i += 2
-                else: # old M
-                    cell_list_new[pos_i] = [cn_temp, cell_Vol_temp,[c_SHR_temp, c_SCR_temp, c_SC_temp, c_auxin_temp, c_SG_temp],cell_list[c_i][3]]
-                    pos_i += 1
-            elif new_vein > 0.5: # new vein formation
-                rd1 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                rd2 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                rd3 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                rd4 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                rd5 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                rd6 = (1 + min(0.9, max(-0.9, np.random.normal(scale=N_sigma))))
-                cell_list_new[pos_i] = ['V', 1, [c_SHR_temp, c_SCR_temp, c_SC_temp, c_auxin_V, c_SG_V],[vm_syn_S_V * rd1, vm_syn_C_V * rd2, vm_syn_SC_V * rd3, vm_syn_auxin_V * rd4,vm_Vol_growth * rd5, 1 * rd6]]  # left Vein
-                pos_i += 1
-            else: # old vein
-                cell_list_new[pos_i] = [cn_temp, cell_Vol_temp,[c_SHR_temp, c_SCR_temp, c_SC_temp, c_auxin_temp, c_SG_temp], cell_list[c_i][3]]
-                pos_i += 1
-        else: # no growth (for debugging)
-            cell_list_new[pos_i] = [cn_temp, cell_Vol_temp,[c_SHR_temp, c_SCR_temp, c_SC_temp, c_auxin_temp, c_SG_temp], cell_list[c_i][3]]
-            pos_i += 1
-    cell_list_new = cell_list_new[0:pos_i]
-    cell_list = copy.deepcopy(cell_list_new)
-    if not t_i%record_step:
-        #print('Time: %7d\t'%t_i, [[c[0],round(c[2][0],0),round(c[2][1],0),round(c[2][2],0)] for c in cell_list])
-        content = ''.join([c[0] for c in cell_list])
-        content = content.split('V')[1:-1]
-        MCL_list = [len(c) for c in content]
-        content = ' '.join([str(c) for c in MCL_list])
-        print('Time: %7d\t' % t_i, content, round(np.mean(MCL_list),2))
-        if not real_simulation:
-            all_concs = [c[2] for c in cell_list]
-            SHR_conc_temp, SCR_conc_temp, SC_conc_temp, auxin_conc_temp, SG_conc_temp = [list(c) for c in zip(*all_concs)]
-            conc_S_time.append(SHR_conc_temp)
-            conc_C_time.append(SCR_conc_temp)
-            conc_SC_time.append(SC_conc_temp)
-            conc_auxin_time.append(auxin_conc_temp)
-            conc_SG_time.append(SG_conc_temp)
+                shr = shr + (c.vm_S - v_SHR_deg + v_SHR_in_l + v_SHR_in_r - v_SC_syn) / vol
 
-# plot conc. dynamics with time
-if not real_simulation:
-    ax = [0 for _ in range(35)]
-    output_fig = 'conc_VS_time.png'
-    fig1, ((ax[0],ax[1],ax[2],ax[3],ax[4],ax[5],ax[6]),(ax[7],ax[8],ax[9],ax[10],ax[11],ax[12],ax[13]),
-           (ax[14],ax[15],ax[16],ax[17],ax[18],ax[19],ax[20]),(ax[21],ax[22],ax[23],ax[24],ax[25],ax[26],ax[27]),
-           (ax[28],ax[29],ax[30],ax[31],ax[32],ax[33],ax[34])) = plt.subplots(5, 7, figsize=(15, 15))
-    plt.rcParams['font.size'] = 12
-    plt.subplots_adjust(left=0.1, bottom=0.11, right=0.98, top=0.98, wspace=0.35, hspace=0.35)
+                # --- SCR dynamics ---
+                v_SCR_syn = c.vm_C * (c0_C_SC + sigmoid(c1_C_SC, sc, c2_C_SC))
+                v_SCR_deg = scr * vol * k_deg_C
+                v_SCR_in_l = (left.scr - scr) * cond_C
+                v_SCR_in_r = (right.scr - scr) * cond_C_r
+                scr = scr + (v_SCR_syn - v_SCR_deg + v_SCR_in_l + v_SCR_in_r - v_SC_syn) / vol
 
-    time_x = range(0,end_time,record_step)
-    y_max = max(1, max(sum(conc_S_time,[])))
-    conc_S_time = list(zip(*conc_S_time))
-    for i in range(7):
-        ax[i].plot(time_x,conc_S_time[i],'k-',linewidth=1)
-        ax[i].set_ylim([0,y_max*1.2])
-        ax[i].set_xlim([0,end_time])
-        ax[i].set_ylabel('SHR')
-        ax[i].spines.right.set_visible(False)
-        ax[i].spines.top.set_visible(False)
-    y_max = max(1, max(sum(conc_C_time,[])))
-    conc_C_time = list(zip(*conc_C_time))
-    for i in range(7):
-        ax[7+i].plot(time_x,conc_C_time[i],'r-',linewidth=1)
-        ax[7+i].set_ylim([0,y_max*1.2])
-        ax[7+i].set_xlim([0,end_time])
-        ax[7+i].set_ylabel('SCR')
-        ax[7+i].spines.right.set_visible(False)
-        ax[7+i].spines.top.set_visible(False)
-    y_max = max(1, max(sum(conc_SC_time,[])))
-    conc_SC_time = list(zip(*conc_SC_time))
-    for i in range(7):
-        ax[14+i].plot(time_x,conc_SC_time[i],'g-',linewidth=1)
-        ax[14+i].set_ylim([0,y_max*1.2])
-        ax[14+i].set_xlim([0,end_time])
-        ax[14+i].set_ylabel('SHR-SCR')
-        ax[14+i].spines.right.set_visible(False)
-        ax[14+i].spines.top.set_visible(False)
-    y_max = max(1, max(sum(conc_auxin_time,[])))
-    conc_auxin_time = list(zip(*conc_auxin_time))
-    for i in range(7):
-        ax[21+i].plot(time_x,conc_auxin_time[i],'b-',linewidth=1)
-        ax[21+i].set_ylim([0,y_max*1.2])
-        ax[21+i].set_xlim([0,end_time])
-        ax[21+i].set_ylabel('Auxin')
-        ax[21+i].spines.right.set_visible(False)
-        ax[21+i].spines.top.set_visible(False)
-    y_max = max(1, max(sum(conc_SG_time,[])))
-    conc_SG_time = list(zip(*conc_SG_time))
-    for i in range(7):
-        ax[28+i].plot(time_x,conc_SG_time[i],'c-',linewidth=1)
-        ax[28+i].set_ylim([0,y_max*1.2])
-        ax[28+i].set_xlim([0,end_time])
-        ax[28+i].set_ylabel('SG')
-        ax[28+i].spines.right.set_visible(False)
-        ax[28+i].spines.top.set_visible(False)
-    fig1.savefig(output_fig, dpi=300)
-    plt.close()
+                # --- SC dynamics ---
+                v_SC_deg = sc * vol * k_deg_SC
+                v_SC_in_l = (left.sc - sc) * cond_SC
+                v_SC_in_r = (right.sc - sc) * cond_SC_r
+                sc = sc + (v_SC_syn - v_SC_deg + v_SC_in_l + v_SC_in_r) / vol
+
+                # Candidate flag: "this M would become a new V" (subject to post-pass rules)
+                cand_this_cell = False
+
+                # --- Auxin & growth only in M ---
+                if cell_type != "V":
+                    v_aux_syn = c.vm_aux * (b0_aux_SC + sigmoid(b1_aux_SC, sc, b2_aux_SC)) * sigmoid(b1_aux_SC*3/4, sc, b3_aux_SC)
+                    v_aux_deg = aux * vol * k_deg_aux
+                    v_aux_in_l = (left.aux - aux) * cond_aux
+                    v_aux_in_r = (right.aux - aux) * cond_aux_r
+                    aux = aux + (v_aux_syn - v_aux_deg + v_aux_in_l + v_aux_in_r) / vol
+
+                    # Nutrient->threshold coupling
+                    auxin_upper_local = p.auxin_upper0 * (1.0 + p.alpha * (p.SG_ref - sg) / p.SG_ref)
+
+                    # vein formation (candidate only)
+                    if aux > auxin_upper_local:
+                        cand_this_cell = True
+                        # Keep M-state here; actual conversion to V happens in post-pass.
+                    else:
+                        # growth term
+                        growth_sg_term = sg / (km_growth_SG + sg)
+                        growth_sc_term = (a0_g_SC + sigmoid(a1_g_SC, sc, a2_g_SC))
+                        growth_aux_term = (d0_g_aux + sigmoid(d1_g_aux, aux, d2_g_aux))
+                        v_growth = growth_sg_term * growth_sc_term * growth_aux_term * c.vm_growth * vol
+
+                        # SG use term
+                        v_use = SG2growth_coef * v_growth + SG2maintain_coef * vol
+
+                        # SG diffusion
+                        v_SG_in_l = (left.sg - sg) * cond_SG
+                        v_SG_in_r = (right.sg - sg) * cond_SG_r
+                        sg = sg + (-v_use + v_SG_in_l + v_SG_in_r) / vol
+                        if sg < 0:
+                            sg = 0.0
+
+                        # Volume update + dilution
+                        old_vol = vol
+                        vol = old_vol + v_growth
+                        if vol > EPSILON:
+                            dilute = old_vol / vol
+                            shr *= dilute
+                            scr *= dilute
+                            sc *= dilute
+                            aux *= dilute
+                            sg *= dilute
+
+                        # Division
+                        if vol >= 2.0:
+                            # split into two daughter M cells
+                            vol = vol / 2.0
+
+                            # Daughter 1/2: copy concentrations (after dilution), new noisy v_max
+                            d1 = _spawn_daughter_M(p, rates, vol, shr, scr, sc, aux, sg, rng)
+                            d2 = _spawn_daughter_M(p, rates, vol, shr, scr, sc, aux, sg, rng)
+
+                            new_cells.append(d1)
+                            cand_newV.append(False)
+                            new_cells.append(d2)
+                            cand_newV.append(False)
+                            continue  # done with this cell
+
+                # -----------------------------
+                # Append updated cell for this i
+                # -----------------------------
+                if old_is_vein[i]:
+                    # Old vein stays vein
+                    new_cells.append(CellState(
+                        cell_type="V", vol=vol,
+                        shr=shr, scr=scr, sc=sc, aux=aux, sg=sg,
+                        vm_S=c.vm_S, vm_C=c.vm_C, vm_SC=c.vm_SC, vm_aux=c.vm_aux,
+                        vm_growth=c.vm_growth, cond_coef=c.cond_coef,
+                    ))
+                    cand_newV.append(False)
+                else:
+                    # This cell is not an old V; keep as M for now
+                    # If it crossed auxin threshold, mark as candidate; may convert in post-pass
+                    new_cells.append(CellState(
+                        cell_type="M", vol=vol,
+                        shr=shr, scr=scr, sc=sc, aux=aux, sg=sg,
+                        vm_S=c.vm_S, vm_C=c.vm_C, vm_SC=c.vm_SC, vm_aux=c.vm_aux,
+                        vm_growth=c.vm_growth, cond_coef=c.cond_coef,
+                    ))
+                    cand_newV.append(cand_this_cell)
+
+            # -----------------------------
+            # Post-pass rule:
+            # If multiple candidate new Vs between two neighboring old Vs:
+            #   keep only the "middle" one (for 2 candidates: choose the second).
+            # -----------------------------
+            oldV_idx = [i for i, isv in enumerate(old_is_vein) if isv]
+
+            if len(oldV_idx) >= 2:
+                for k in range(len(oldV_idx)):
+                    leftV = oldV_idx[k]
+                    rightV = oldV_idx[(k + 1) % len(oldV_idx)]
+
+                    interval = []
+                    j = (leftV + 1) % n
+                    while j != rightV:
+                        interval.append(j)
+                        j = (j + 1) % n
+
+                    if not interval:
+                        continue
+
+                    candidates = [j for j in interval if cand_newV[j]]
+                    if not candidates:
+                        continue
+
+                    # Choose the "middle" in traversal order.
+                    winner = candidates[len(candidates) // 2]
+
+                    # Convert winner to V with reset behavior
+                    w = new_cells[winner]
+                    new_cells[winner] = _spawn_vein_from(p, rates, w.shr, w.scr, w.sc, rng)
+
+                    # Reset auxin in all other M cells in this interval
+                    for j in interval:
+                        if j == winner:
+                            continue
+                        if new_cells[j].cell_type != "V":
+                            new_cells[j].aux = 0.0
+
+            cells = new_cells
+
+            # record
+            if (t % p.record_step) == 0 or t == p.end_time:
+                cell_types = [c.cell_type for c in cells]
+                MCL_list = mcl_list_from_identities(cell_types)
+                print({
+                    "MCL_list": MCL_list,
+                    "MCL_mean": round(float(np.mean(MCL_list)), 2) if MCL_list else 0.0,
+                    "Cell_num": sum(MCL_list) + len(MCL_list) + 1
+                })
+                writer.writerow(snapshot_row(t, cells))
+
+def _spawn_daughter_M(p: Params, rates: Dict[str, Any], vol: float,
+                      shr: float, scr: float, sc: float, aux: float, sg: float,
+                      rng: np.random.Generator) -> CellState:
+    """Create a mesophyll daughter with fresh noise on v_max and cond_coef."""
+    def noisy(vm: float) -> float:
+        return vm * clipped_noise(rng, p.noise_sigma)
+
+    def noisy_cond() -> float:
+        return 1.0 * clipped_noise(rng, p.noise_sigma)
+
+    return CellState(
+        cell_type="M",
+        vol=vol,
+        shr=shr, scr=scr, sc=sc, aux=aux, sg=sg,
+        vm_S=noisy(rates["vm_syn_S_M"]),
+        vm_C=noisy(rates["vm_syn_C_M"]),
+        vm_SC=noisy(rates["vm_syn_SC_M"]),
+        vm_aux=noisy(rates["vm_syn_aux_M"]),
+        vm_growth=noisy(rates["vm_Vol_growth"]),
+        cond_coef=noisy_cond(),
+    )
+
+
+def _spawn_vein_from(p: Params, rates: Dict[str, Any],
+                     shr: float, scr: float, sc: float,
+                     rng: np.random.Generator) -> CellState:
+    """Create a new vein cell with vein-type v_max and default vein aux/sg."""
+
+    def noisy(vm: float) -> float:
+        return vm * clipped_noise(rng, p.noise_sigma)
+
+    def noisy_cond() -> float:
+        return 1.0 * clipped_noise(rng, p.noise_sigma)
+
+    return CellState(
+        cell_type="V",
+        vol=1.0,
+        shr=shr, scr=scr, sc=sc, aux=0.0, sg=p.SG_ref,
+        vm_S=noisy(rates["vm_syn_S_V"]),
+        vm_C=noisy(rates["vm_syn_C_V"]),
+        vm_SC=noisy(rates["vm_syn_SC_V"]),
+        vm_aux=noisy(rates["vm_syn_aux_V"]),
+        vm_growth=noisy(rates["vm_Vol_growth"]),
+        cond_coef=noisy_cond(),
+    )
+
+
+# -----------------------------
+# CLI
+# -----------------------------
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="LeafDev simulator.")
+    parser.add_argument("SHR_coef", type=float)
+    parser.add_argument("SCR_coef", type=float)
+    parser.add_argument("auxin_coef", type=float)
+    parser.add_argument("cond_S_coef", type=float)
+    parser.add_argument("km_SC_C_coef", type=float)
+
+    # Runtime controls
+    parser.add_argument("--end_time", type=int, default=1_000_000)
+    parser.add_argument("--record_step", type=int, default=100000)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--noise_sigma", type=float, default=0.05)
+
+    # Biology toggles
+    parser.add_argument("--SHR_35S", type=int, default=0)
+    parser.add_argument("--auxin_upper0", type=float, default=30.0)
+    parser.add_argument("--alpha", type=float, default=-0.5)
+    parser.add_argument("--SG_ref", type=float, default=50.0)
+    parser.add_argument("--initial_m", type=int, default=5)
+
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    p = Params(
+        end_time=args.end_time,
+        record_step=args.record_step,
+        seed=args.seed,
+        noise_sigma=args.noise_sigma,
+
+        SHR_coef=args.SHR_coef,
+        SCR_coef=args.SCR_coef,
+        auxin_coef=args.auxin_coef,
+        cond_S_coef=args.cond_S_coef,
+        km_SC_C_coef=args.km_SC_C_coef,
+
+        SHR_35S=args.SHR_35S,
+
+        auxin_upper0=args.auxin_upper0,
+        alpha=args.alpha,
+        SG_ref=args.SG_ref,
+
+        initial_m_cells_between_veins=args.initial_m,
+    )
+
+    file_str_content = [p.SHR_coef, p.SCR_coef, p.auxin_coef, p.cond_S_coef, p.km_SC_C_coef, p.end_time, p.SHR_35S]
+    file_str = "_".join([str(c) for c in file_str_content])
+    fn_out = "leafDevSimulator_output_" + file_str + ".csv"
+    simulate(p, fn_out)
+    print(f"Wrote output to: {fn_out}")
+
+
+if __name__ == "__main__":
+    main()
